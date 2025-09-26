@@ -89,13 +89,14 @@ void QuadEstimatorEKF::UpdateFromIMU(V3F accel, V3F gyro)
   //       (Quaternion<float> also has a IntegrateBodyRate function, though this uses quaternions, not Euler angles)
 
   ////////////////////////////// BEGIN STUDENT CODE ///////////////////////////
-  // SMALL ANGLE GYRO INTEGRATION:
-  // (replace the code below)
-  // make sure you comment it out when you add your own code -- otherwise e.g. you might integrate yaw twice
 
-  float predictedPitch = pitchEst + dtIMU * gyro.y;
-  float predictedRoll = rollEst + dtIMU * gyro.x;
-  ekfState(6) = ekfState(6) + dtIMU * gyro.z;	// yaw
+  // Improved integration using quaternions
+  Quaternion<float> attitude = Quaternion<float>::FromEuler123_RPY(rollEst, pitchEst, ekfState(6));
+  attitude.IntegrateBodyRate(gyro, dtIMU);
+
+  float predictedPitch = attitude.Pitch();
+  float predictedRoll = attitude.Roll();
+  ekfState(6) = attitude.Yaw();
 
   // normalize yaw to -pi .. pi
   if (ekfState(6) > F_PI) ekfState(6) -= 2.f*F_PI;
@@ -162,6 +163,20 @@ VectorXf QuadEstimatorEKF::PredictState(VectorXf curState, float dt, V3F accel, 
 
   ////////////////////////////// BEGIN STUDENT CODE ///////////////////////////
 
+  // State vector: [x, y, z, vx, vy, vz, yaw]
+  // Predict position using current velocity
+  predictedState(0) = curState(0) + dt * curState(3);  // x = x + dt * vx
+  predictedState(1) = curState(1) + dt * curState(4);  // y = y + dt * vy
+  predictedState(2) = curState(2) + dt * curState(5);  // z = z + dt * vz
+
+  // Convert body frame acceleration to inertial frame and predict velocity
+  V3F accelInertial = attitude.Rotate_BtoI(accel);
+  predictedState(3) = curState(3) + dt * accelInertial.x;  // vx = vx + dt * ax
+  predictedState(4) = curState(4) + dt * accelInertial.y;  // vy = vy + dt * ay
+  predictedState(5) = curState(5) + dt * (accelInertial.z - 9.81f);  // vz = vz + dt * (az - g)
+
+  // Yaw is already integrated in UpdateFromIMU, don't integrate again
+  predictedState(6) = curState(6);
 
   /////////////////////////////// END STUDENT CODE ////////////////////////////
 
@@ -189,6 +204,26 @@ MatrixXf QuadEstimatorEKF::GetRbgPrime(float roll, float pitch, float yaw)
 
   ////////////////////////////// BEGIN STUDENT CODE ///////////////////////////
 
+  // RbgPrime is the partial derivative of Rbg with respect to yaw
+  // This is the derivative of the rotation matrix from body to global frame
+  float cosYaw = cos(yaw);
+  float sinYaw = sin(yaw);
+  float cosPitch = cos(pitch);
+  float sinPitch = sin(pitch);
+  float cosRoll = cos(roll);
+  float sinRoll = sin(roll);
+
+  RbgPrime(0, 0) = -cosPitch * sinYaw;
+  RbgPrime(0, 1) = -sinRoll * sinPitch * sinYaw - cosRoll * cosYaw;
+  RbgPrime(0, 2) = -cosRoll * sinPitch * sinYaw + sinRoll * cosYaw;
+
+  RbgPrime(1, 0) = cosPitch * cosYaw;
+  RbgPrime(1, 1) = sinRoll * sinPitch * cosYaw - cosRoll * sinYaw;
+  RbgPrime(1, 2) = cosRoll * sinPitch * cosYaw + sinRoll * sinYaw;
+
+  RbgPrime(2, 0) = 0;
+  RbgPrime(2, 1) = 0;
+  RbgPrime(2, 2) = 0;
 
   /////////////////////////////// END STUDENT CODE ////////////////////////////
 
@@ -235,6 +270,22 @@ void QuadEstimatorEKF::Predict(float dt, V3F accel, V3F gyro)
 
   ////////////////////////////// BEGIN STUDENT CODE ///////////////////////////
 
+  // Build the transition jacobian gPrime
+  // State: [x, y, z, vx, vy, vz, yaw]
+
+  // Position derivatives (x, y, z are based on velocity)
+  gPrime(0, 3) = dt;  // dx/dvx = dt
+  gPrime(1, 4) = dt;  // dy/dvy = dt
+  gPrime(2, 5) = dt;  // dz/dvz = dt
+
+  // Velocity derivatives (velocity depends on acceleration in inertial frame)
+  // Acceleration in inertial frame depends on attitude (yaw)
+  gPrime(3, 6) = (RbgPrime(0, 0) * accel.x + RbgPrime(0, 1) * accel.y + RbgPrime(0, 2) * accel.z) * dt;
+  gPrime(4, 6) = (RbgPrime(1, 0) * accel.x + RbgPrime(1, 1) * accel.y + RbgPrime(1, 2) * accel.z) * dt;
+  gPrime(5, 6) = (RbgPrime(2, 0) * accel.x + RbgPrime(2, 1) * accel.y + RbgPrime(2, 2) * accel.z) * dt;
+
+  // Update covariance: P = gPrime * P * gPrime^T + Q
+  ekfCov = gPrime * ekfCov * gPrime.transpose() + Q;
 
   /////////////////////////////// END STUDENT CODE ////////////////////////////
 
@@ -260,6 +311,20 @@ void QuadEstimatorEKF::UpdateFromGPS(V3F pos, V3F vel)
   //  - this is a very simple update
   ////////////////////////////// BEGIN STUDENT CODE ///////////////////////////
 
+  // GPS observes position and velocity directly
+  // State vector: [x, y, z, vx, vy, vz, yaw]
+  // GPS measurement: [x, y, z, vx, vy, vz]
+
+  // Set up measurement model jacobian - GPS directly observes first 6 states
+  for (int i = 0; i < 6; i++) {
+    hPrime(i, i) = 1;  // Direct observation
+  }
+
+  // Predicted measurements are just the current state estimates
+  for (int i = 0; i < 6; i++) {
+    zFromX(i) = ekfState(i);
+  }
+
   /////////////////////////////// END STUDENT CODE ////////////////////////////
 
   Update(z, hPrime, R_GPS, zFromX);
@@ -281,6 +346,17 @@ void QuadEstimatorEKF::UpdateFromMag(float magYaw)
   //  - The magnetomer measurement covariance is available in member variable R_Mag
   ////////////////////////////// BEGIN STUDENT CODE ///////////////////////////
 
+  // Set up the measurement model
+  hPrime(0, 6) = 1;  // The yaw measurement directly observes state(6)
+
+  // Predicted measurement (what we expect the magnetometer to read)
+  zFromX(0) = ekfState(6);
+
+  // Normalize the difference between measured and estimated yaw
+  float yawDiff = z(0) - zFromX(0);
+  if (yawDiff > F_PI) yawDiff -= 2.f * F_PI;
+  if (yawDiff < -F_PI) yawDiff += 2.f * F_PI;
+  z(0) = ekfState(6) + yawDiff;  // Use normalized difference
 
   /////////////////////////////// END STUDENT CODE ////////////////////////////
 
